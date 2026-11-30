@@ -145,6 +145,48 @@ def _tile_slices(
     return slice(y0, y0 + tile_size), slice(x0, x0 + tile_size), (iy, ix)
 
 
+def _crop_spatial(values: np.ndarray, halo: int) -> np.ndarray:
+    if halo <= 0:
+        return values
+    if min(values.shape[-2], values.shape[-1]) <= 2 * halo:
+        raise ValueError(
+            f"halo={halo} is too large for spatial shape {values.shape[-2:]}"
+        )
+    return values[..., halo:-halo, halo:-halo]
+
+
+def _shapiro_2d(values: np.ndarray, passes: int) -> np.ndarray:
+    """Separable 1-2-1 smoother; damps 2-grid checkerboard, keeps larger scales."""
+    if passes <= 0:
+        return values
+    out = np.array(values, dtype=np.float32, copy=True)
+    for _ in range(passes):
+        left = np.empty_like(out)
+        left[..., 1:] = out[..., :-1]
+        left[..., 0] = out[..., 0]
+        right = np.empty_like(out)
+        right[..., :-1] = out[..., 1:]
+        right[..., -1] = out[..., -1]
+        out = 0.25 * left + 0.5 * out + 0.25 * right
+        up = np.empty_like(out)
+        up[..., 1:, :] = out[..., :-1, :]
+        up[..., 0, :] = out[..., 0, :]
+        down = np.empty_like(out)
+        down[..., :-1, :] = out[..., 1:, :]
+        down[..., -1, :] = out[..., -1, :]
+        out = 0.25 * up + 0.5 * out + 0.25 * down
+    return out
+
+
+def _checkerboard_score(field_2d: np.ndarray) -> float:
+    """Ratio of 1-grid to 2-grid mean |Δ|. Checkerboard pushes this well above 1."""
+    dx = float(np.mean(np.abs(np.diff(field_2d, axis=1))))
+    dy = float(np.mean(np.abs(np.diff(field_2d, axis=0))))
+    dx2 = float(np.mean(np.abs(field_2d[:, 2:] - field_2d[:, :-2])))
+    dy2 = float(np.mean(np.abs(field_2d[2:, :] - field_2d[:-2, :])))
+    return 0.5 * (dx / (dx2 + 1e-8) + dy / (dy2 + 1e-8))
+
+
 def _read_hrrr_var(
     fs: s3fs.S3FileSystem,
     root: str,
@@ -810,6 +852,18 @@ def parse_args() -> argparse.Namespace:
         default=int(os.environ.get("HRRR_STEPS", "3")),
     )
     parser.add_argument(
+        "--halo",
+        type=int,
+        default=int(os.environ.get("HRRR_HALO", "16")),
+        help="Extra HRRR context pixels on each side; cropped off after rollout.",
+    )
+    parser.add_argument(
+        "--shapiro-passes",
+        type=int,
+        default=int(os.environ.get("HRRR_SHAPIRO_PASSES", "1")),
+        help="1-2-1 Shapiro passes on forecast fields to damp 2-grid patch noise.",
+    )
+    parser.add_argument(
         "--wind-frame",
         default=os.environ.get("HRRR_WIND_FRAME", "grid_relative_to_earth"),
         choices=("as_is", "grid_relative_to_earth"),
@@ -862,7 +916,8 @@ def main() -> None:
     print(f"AUX_DATA_ROOT={aux_root}")
     print(f"analysis_time={analysis_time}")
     print(
-        f"run options: tile_size={args.tile_size} steps={args.steps} "
+        f"run options: tile_size={args.tile_size} halo={args.halo} "
+        f"shapiro_passes={args.shapiro_passes} steps={args.steps} "
         f"center=({args.center_lat},{args.center_lon}) "
         f"wind_frame={args.wind_frame} static_source={args.static_source}"
     )
@@ -872,11 +927,16 @@ def main() -> None:
             "STRATA U/V are earth-relative. Prefer --wind-frame grid_relative_to_earth."
         )
 
+    if args.halo < 0:
+        raise ValueError(f"halo must be >= 0, got {args.halo}")
+    if args.shapiro_passes < 0:
+        raise ValueError(f"shapiro-passes must be >= 0, got {args.shapiro_passes}")
+    run_tile_size = args.tile_size + 2 * args.halo
     hrrr = fetch_hrrr_tile(
         analysis_time=analysis_time,
         center_lat=args.center_lat,
         center_lon=args.center_lon,
-        tile_size=args.tile_size,
+        tile_size=run_tile_size,
         wind_frame=args.wind_frame,
     )
     print(
@@ -922,7 +982,7 @@ def main() -> None:
         lat_tile=np.asarray(hrrr["lat_tile"], dtype=np.float32),
         lon_tile=np.asarray(hrrr["lon_tile"], dtype=np.float32),
         static_tile=static_tile,
-        tile_size=args.tile_size,
+        tile_size=run_tile_size,
     )
     outputs, out_coords, dt_minutes = run_rollout(
         model=model,
@@ -931,6 +991,33 @@ def main() -> None:
         analysis_time=analysis_time,
         n_steps=args.steps,
     )
+
+    t2m_name = "T_2m"
+    out_var_names = [str(v) for v in out_coords["variable"]]
+    if t2m_name in out_var_names:
+        t2m_idx = out_var_names.index(t2m_name)
+        t2m_raw = outputs[0, 0, t2m_idx, 0]
+        print(f"T_2m checkerboard score (raw)={_checkerboard_score(t2m_raw):.3f}")
+
+    x_np = _crop_spatial(x_np, args.halo)
+    outputs = _crop_spatial(outputs, args.halo)
+    lat_tile = _crop_spatial(np.asarray(hrrr["lat_tile"], dtype=np.float32), args.halo)
+    lon_tile = _crop_spatial(np.asarray(hrrr["lon_tile"], dtype=np.float32), args.halo)
+    if args.halo:
+        out_coords["x"] = np.arange(outputs.shape[-2], dtype=np.int64)
+        out_coords["y"] = np.arange(outputs.shape[-1], dtype=np.int64)
+        print(
+            f"cropped halo={args.halo}: interior shape={tuple(outputs.shape[-2:])} "
+            f"(requested tile_size={args.tile_size})"
+        )
+
+    if args.shapiro_passes:
+        outputs = _shapiro_2d(outputs, args.shapiro_passes)
+        print(f"applied Shapiro smoother passes={args.shapiro_passes}")
+        if t2m_name in out_var_names:
+            t2m_idx = out_var_names.index(t2m_name)
+            t2m_s = outputs[0, 0, t2m_idx, 0]
+            print(f"T_2m checkerboard score (smoothed)={_checkerboard_score(t2m_s):.3f}")
 
     output_netcdf = args.output_netcdf.strip()
     if output_netcdf:
@@ -947,8 +1034,8 @@ def main() -> None:
         out_coords=out_coords,
         analysis_time=analysis_time,
         dt_minutes=dt_minutes,
-        lat_tile=np.asarray(hrrr["lat_tile"], dtype=np.float32),
-        lon_tile=np.asarray(hrrr["lon_tile"], dtype=np.float32),
+        lat_tile=lat_tile,
+        lon_tile=lon_tile,
         checkpoint_path=checkpoint_path,
         prs_root=str(hrrr["prs_root"]),
         sfc_root=str(hrrr["sfc_root"]),
