@@ -515,18 +515,30 @@ def build_static_forcing_tile(
         src_vals_t = torch.from_numpy(src_vals)
         return interp(src_vals_t).detach().cpu().numpy().reshape(lat_tile.shape)
 
+    hrrr_land = np.asarray(hrrr["landfrac"], dtype=np.float32)
+    hrrr_phis = np.asarray(hrrr["hgt_sfc"], dtype=np.float32) * GRAVITY
+    scream_land = _regrid_static("landfrac")
+    scream_phis = _regrid_static("phis")
+    sgh30 = _regrid_static("sgh30")
+
     if static_source == "scream":
-        phis = _regrid_static("phis")
-        sgh30 = _regrid_static("sgh30")
-        landfrac = _regrid_static("landfrac")
+        phis = scream_phis
+        landfrac = scream_land
     elif static_source == "hrrr_mixed":
-        phis = np.asarray(hrrr["hgt_sfc"], dtype=np.float32) * GRAVITY
-        sgh30 = _regrid_static("sgh30")
-        landfrac = np.asarray(hrrr["landfrac"], dtype=np.float32)
+        phis = hrrr_phis
+        landfrac = hrrr_land
+        # Isolated islands exist in HRRR but may be ocean in the nearest
+        # SCREAM column; do not apply land subgrid roughness over water.
+        sgh30 = sgh30 * (hrrr_land >= 0.5).astype(np.float32)
     else:
         raise ValueError(f"unknown static_source={static_source!r}")
 
-    static_tile = np.stack([phis, sgh30, landfrac], axis=0).astype(np.float32)[:, None]
+    hrrr_is_land = hrrr_land >= 0.5
+    scream_is_land = scream_land >= 0.5
+    disagree = hrrr_is_land != scream_is_land
+    n_disagree = int(disagree.sum())
+    n_hrrr_land = int(hrrr_is_land.sum())
+    n_scream_land = int(scream_is_land.sum())
     print(
         "static forcing ranges: "
         f"source={static_source} "
@@ -534,6 +546,23 @@ def build_static_forcing_tile(
         f"sgh30=[{float(sgh30.min()):.5g},{float(sgh30.max()):.5g}] "
         f"landfrac=[{float(landfrac.min()):.5g},{float(landfrac.max()):.5g}]"
     )
+    print(
+        "land/terrain check: "
+        f"hrrr_land_pixels={n_hrrr_land} scream_land_pixels={n_scream_land} "
+        f"disagree={n_disagree} "
+        f"hrrr_phis_on_hrrr_land=[{float(hrrr_phis[hrrr_is_land].min()) if n_hrrr_land else float('nan'):.5g},"
+        f"{float(hrrr_phis[hrrr_is_land].max()) if n_hrrr_land else float('nan'):.5g}] "
+        f"scream_phis_on_hrrr_land=[{float(scream_phis[hrrr_is_land].min()) if n_hrrr_land else float('nan'):.5g},"
+        f"{float(scream_phis[hrrr_is_land].max()) if n_hrrr_land else float('nan'):.5g}]"
+    )
+    if n_hrrr_land and n_disagree:
+        print(
+            "warning: HRRR LAND and regridded SCREAM landfrac disagree on "
+            f"{n_disagree} pixels (islands/coasts). Prefer static_source=hrrr_mixed "
+            "so terrain/land match the HRRR initial condition."
+        )
+
+    static_tile = np.stack([phis, sgh30, landfrac], axis=0).astype(np.float32)[:, None]
     return static_tile
 
 
@@ -791,12 +820,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--static-source",
-        default=os.environ.get("HRRR_STATIC_SOURCE", "scream"),
+        default=os.environ.get("HRRR_STATIC_SOURCE", "hrrr_mixed"),
         choices=("scream", "hrrr_mixed"),
         help=(
-            "Static forcing source: 'scream' uses released phis/sgh30/landfrac "
-            "regridded to the HRRR tile; 'hrrr_mixed' uses HRRR phis/landfrac plus "
-            "released sgh30."
+            "Static forcing source: 'hrrr_mixed' uses HRRR phis/landfrac plus "
+            "released sgh30 (recommended so islands/coasts match the IC); "
+            "'scream' uses released phis/sgh30/landfrac regridded to the tile."
         ),
     )
     parser.add_argument(
