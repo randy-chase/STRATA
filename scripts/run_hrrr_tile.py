@@ -86,9 +86,6 @@ HRRR_PR_LEVELS_HPA = (
 )
 GRAVITY = np.float32(9.80665)
 STATIC_FORCING_ORDER = ("phis", "sgh30", "landfrac")
-SCREAM_LEVEL_START = 8
-SCREAM_LEVEL_END = 32
-SCREAM_PLEVEL = 1
 # Training zarr / channel labels are the 32-level subset of the 128-level
 # hybrid grid: hyam_sub = hyam_full[3::4]. Channel ``k`` is hyam_sub[k],
 # not hyam_full[k]. See tests/test_plev_pipeline.py.
@@ -359,15 +356,19 @@ def _subsampled_hybrid_coefficients(
 def _target_pressures_from_aux(
     vertical_coordinate_path: str,
     surface_pressure_pa: np.ndarray,
+    level_indices: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     with xr.open_dataset(vertical_coordinate_path) as ds_vert:
         hyam_all = ds_vert["hyam"].values.astype(np.float32)
         hybm_all = ds_vert["hybm"].values.astype(np.float32)
         p0_pa = float(ds_vert["P0"].values) if "P0" in ds_vert else 100000.0
     hyam_sub, hybm_sub = _subsampled_hybrid_coefficients(hyam_all, hybm_all)
-    level_indices = np.arange(
-        SCREAM_LEVEL_START, SCREAM_LEVEL_END, SCREAM_PLEVEL, dtype=np.int64
-    )
+    level_indices = np.asarray(level_indices, dtype=np.int64)
+    if np.any(level_indices < 0) or np.any(level_indices >= hyam_sub.shape[0]):
+        raise ValueError(
+            f"level indices {level_indices.tolist()} are outside the 32-level "
+            f"subset of length {hyam_sub.shape[0]}."
+        )
     hyam = hyam_sub[level_indices]
     hybm = hybm_sub[level_indices]
     target_pressure = (
@@ -380,10 +381,11 @@ def build_scream_inputs(
     hrrr: dict[str, np.ndarray | np.datetime64 | str | tuple[int, int]],
     in_variable_names: list[str],
     vertical_coordinate_path: str,
+    level_indices: np.ndarray,
 ) -> tuple[np.ndarray, dict[str, tuple[float, float]]]:
     ps = np.asarray(hrrr["ps"], dtype=np.float32)
     target_pressure, level_indices, p0_pa = _target_pressures_from_aux(
-        vertical_coordinate_path, ps
+        vertical_coordinate_path, ps, level_indices
     )
 
     src_pressure = (np.asarray(HRRR_PR_LEVELS_HPA, dtype=np.float32) * 100.0)[
@@ -424,6 +426,13 @@ def build_scream_inputs(
         channels[f"omega_{lev}"] = omega_on_scream[i]
         channels[f"qv_{lev}"] = qv_on_scream[i]
     channels["T_2m"] = np.asarray(hrrr["t2m"], dtype=np.float32)
+
+    missing = [name for name in in_variable_names if name not in channels]
+    if missing:
+        raise KeyError(
+            "HRRR mapping is missing checkpoint input channels: "
+            f"{missing[:8]}{'...' if len(missing) > 8 else ''}"
+        )
 
     x_np = np.stack([channels[name] for name in in_variable_names], axis=0).astype(
         np.float32
@@ -581,6 +590,7 @@ def run_rollout(
     coords = dict(model.input_coords())
     coords["batch"] = np.empty(1)
     coords["time"] = np.array([analysis_time])
+    coords["lead_time"] = np.array([np.timedelta64(0, "ns")])
     coords["face"] = np.array([0], dtype=np.int64)
     coords["x"] = np.arange(x_np.shape[-2], dtype=np.int64)
     coords["y"] = np.arange(x_np.shape[-1], dtype=np.int64)
@@ -747,16 +757,32 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--analysis-time",
-        default="2026-07-01T12:00:00",
+        default=os.environ.get("HRRR_ANALYSIS_TIME", "2026-07-01T12:00:00"),
         help="HRRR analysis time in ISO format.",
     )
-    parser.add_argument("--center-lat", type=float, default=39.0)
-    parser.add_argument("--center-lon", type=float, default=-97.0)
-    parser.add_argument("--tile-size", type=int, default=256)
-    parser.add_argument("--steps", type=int, default=3)
+    parser.add_argument(
+        "--center-lat",
+        type=float,
+        default=float(os.environ.get("HRRR_CENTER_LAT", "39.0")),
+    )
+    parser.add_argument(
+        "--center-lon",
+        type=float,
+        default=float(os.environ.get("HRRR_CENTER_LON", "-97.0")),
+    )
+    parser.add_argument(
+        "--tile-size",
+        type=int,
+        default=int(os.environ.get("HRRR_TILE_SIZE", "256")),
+    )
+    parser.add_argument(
+        "--steps",
+        type=int,
+        default=int(os.environ.get("HRRR_STEPS", "3")),
+    )
     parser.add_argument(
         "--wind-frame",
-        default=os.environ.get("HRRR_WIND_FRAME", "as_is"),
+        default=os.environ.get("HRRR_WIND_FRAME", "grid_relative_to_earth"),
         choices=("as_is", "grid_relative_to_earth"),
         help=(
             "Interpretation of HRRR UGRD/VGRD: 'as_is' passes through unchanged; "
@@ -806,6 +832,16 @@ def main() -> None:
     print(f"checkpoint={checkpoint_path}")
     print(f"AUX_DATA_ROOT={aux_root}")
     print(f"analysis_time={analysis_time}")
+    print(
+        f"run options: tile_size={args.tile_size} steps={args.steps} "
+        f"center=({args.center_lat},{args.center_lon}) "
+        f"wind_frame={args.wind_frame} static_source={args.static_source}"
+    )
+    if args.wind_frame == "as_is":
+        print(
+            "warning: HRRR UGRD/VGRD on Lambert are typically grid-relative; "
+            "STRATA U/V are earth-relative. Prefer --wind-frame grid_relative_to_earth."
+        )
 
     hrrr = fetch_hrrr_tile(
         analysis_time=analysis_time,
@@ -834,10 +870,13 @@ def main() -> None:
     model.eval()
 
     input_vars = list(model.input_coords()["variable"])
+    level_indices = np.asarray(model.levels, dtype=np.int64)
+    print(f"checkpoint levels={level_indices.tolist()}")
     x_np, stats = build_scream_inputs(
         hrrr=hrrr,
         in_variable_names=input_vars,
         vertical_coordinate_path=str(vertical_path),
+        level_indices=level_indices,
     )
     static_tile = build_static_forcing_tile(
         hrrr=hrrr,
